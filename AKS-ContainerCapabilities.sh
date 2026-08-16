@@ -46,6 +46,8 @@ if ! NS_JSON=$(kubectl get ns -o json 2>/dev/null); then
     exit 1
 fi
 
+START_TIME_NS=$(date +%s%N)
+
 # Informational: AKS-managed nodes typically carry kubernetes.azure.com/* labels.
 if NODES_JSON=$(kubectl get nodes -o json 2>/dev/null); then
     if echo "$NODES_JSON" | jq -e '[.items[]?.metadata.labels["kubernetes.azure.com/cluster"]?] | any(. != null and . != "")' >/dev/null 2>&1; then
@@ -203,16 +205,21 @@ while read -r NS; do
         echo ""
     fi
 
-    PODS=$(kubectl get pods -n "$NS" -o json | jq -r '.items[].metadata.name')
-
-    if [[ -z "$PODS" ]]; then
+    # One list call per namespace; reuse full pod objects (no per-pod get)
+    if ! PODS_JSON=$(kubectl get pods -n "$NS" -o json 2>/dev/null); then
+        [[ "$OUTPUT_MODE" == "text" ]] && echo "  [WARN] Failed to list pods in namespace: $NS" && echo ""
+        continue
+    fi
+    POD_COUNT=$(echo "$PODS_JSON" | jq -r '.items | length')
+    if [[ "$POD_COUNT" -eq 0 ]]; then
         [[ "$OUTPUT_MODE" == "text" ]] && echo "  [INFO] No pods in namespace: $NS" && echo ""
         continue
     fi
 
-    while read -r POD; do
+    while IFS= read -r POD_JSON; do
+        [[ -z "$POD_JSON" ]] && continue
+        POD=$(echo "$POD_JSON" | jq -r '.metadata.name')
         [[ -z "$POD" ]] && continue
-        POD_JSON=$(kubectl get pod "$POD" -n "$NS" -o json)
 
 
         SHARE_PROC_NS=$(echo "$POD_JSON" | jq -r '.spec.shareProcessNamespace // false | tostring | ascii_downcase')
@@ -677,10 +684,28 @@ while read -r NS; do
             JSON_ITEMS+=("$JSON_ITEM")
         fi
 
-    done <<< "$PODS"
+    done < <(echo "$PODS_JSON" | jq -c '.items[]')
 
 done <<< "$NS_LIST"
 
 if [[ "$OUTPUT_MODE" == "json" ]]; then
     printf '%s\n' "${JSON_ITEMS[@]}" | jq -s .
+fi
+
+# Duration footer (stderr for csv/json so machine output stays parseable)
+END_TIME_NS=$(date +%s%N)
+DURATION_NS=$((END_TIME_NS - START_TIME_NS))
+DURATION_MS=$((DURATION_NS / 1000000))
+MS=$((DURATION_MS % 1000))
+SEC=$(( (DURATION_MS / 1000) % 60 ))
+MIN=$(( (DURATION_MS / 60000) % 60 ))
+HOUR=$(( DURATION_MS / 3600000 ))
+if [[ "$OUTPUT_MODE" == "text" ]]; then
+  printf "===== Caps Audit Complete =====\n"
+  printf "Execution time: %02d:%02d:%02d.%03d (HH:MM:SS.mmm)\n" \
+         "$HOUR" "$MIN" "$SEC" "$MS"
+else
+  printf "===== Caps Audit Complete =====\n" >&2
+  printf "Execution time: %02d:%02d:%02d.%03d (HH:MM:SS.mmm)\n" \
+         "$HOUR" "$MIN" "$SEC" "$MS" >&2
 fi

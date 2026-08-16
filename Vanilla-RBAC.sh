@@ -173,6 +173,8 @@ fi
 set -e
 set -o pipefail
 
+START_TIME_NS=$(date +%s%N)
+
 K="${K:-kubectl}"
 
 # Print audit banner, current user context, and output legend
@@ -372,14 +374,14 @@ get_subjects_for_role() {
     ensure_rbac_cache
 
     local subjects
-    if [[ "$ns" == "cluster" ]]; then
+    if [[ "$ns" == "cluster" || "$kind" == "ClusterRole" ]]; then
         # ClusterRoles can be bound via ClusterRoleBindings OR via RoleBindings in any namespace
         # Both paths must be queried, otherwise subjects granted through RoleBinding→ClusterRole are missed.
         local crb_subjects rb_subjects
         crb_subjects=$(echo "$ALL_CRB" \
           | jq -r --arg ROLE "$name" '
               .items[]
-              | select(.roleRef.name == $ROLE)
+              | select(.roleRef.kind == "ClusterRole" and .roleRef.name == $ROLE)
               | . as $binding
               | .subjects[]?
               | {kind:.kind,name:.name,namespace:(.namespace//"-"),binding:($binding.metadata.name)}
@@ -395,10 +397,11 @@ get_subjects_for_role() {
         subjects=$(printf '%s\n%s\n' "$crb_subjects" "$rb_subjects" \
           | jq -s 'add | unique_by(.kind + .name + .namespace + .binding)')
     else
+        # Namespaced Role: only RoleBindings that reference this Role (not a same-named ClusterRole)
         subjects=$(echo "$ALL_RB" \
           | jq -r --arg ROLE "$name" --arg NS "$ns" '
               .items[]
-              | select(.metadata.namespace == $NS and .roleRef.name == $ROLE)
+              | select(.metadata.namespace == $NS and .roleRef.kind == "Role" and .roleRef.name == $ROLE)
               | . as $binding
               | .subjects[]?
               | {kind:.kind,name:.name,namespace:(.namespace//"-"),binding:($binding.metadata.name)}
@@ -859,95 +862,113 @@ echo "Checking: subjects who can get/list/watch configmaps in system namespaces:
 echo "  Targets: ${SYSTEM_CONFIGMAP_NAMESPACES[*]}"
 echo
 
+# One namespace list; index roles that can read configmaps once (avoid per-binding jq + CRB×N)
+declare -A _CM_READ_CR_SET _CM_READ_ROLE_SET _NS_PRESENT _CHECK14_TARGET_SET
+while IFS= read -r _n; do
+  [[ -n "$_n" ]] && _NS_PRESENT["$_n"]=1
+done < <($K get ns -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null || true)
+
+while IFS= read -r _n; do
+  [[ -n "$_n" ]] && _CM_READ_CR_SET["$_n"]=1
+done < <(echo "$ALL_ROLES_AND_CR" | jq -r '
+  .items[]
+  | select(.kind=="ClusterRole")
+  | select(
+      [.rules[]? |
+        ((.resources // [] | index("configmaps")) != null or (.resources // [] | index("*")) != null)
+        and
+        ((.verbs // [] | index("get")) != null or (.verbs // [] | index("list")) != null
+         or (.verbs // [] | index("watch")) != null or (.verbs // [] | index("*")) != null)
+      ] | any
+    )
+  | .metadata.name
+')
+
+while IFS= read -r _n; do
+  [[ -n "$_n" ]] && _CM_READ_ROLE_SET["$_n"]=1
+done < <(echo "$ALL_ROLES_AND_CR" | jq -r '
+  .items[]
+  | select(.kind=="Role")
+  | select(
+      [.rules[]? |
+        ((.resources // [] | index("configmaps")) != null or (.resources // [] | index("*")) != null)
+        and
+        ((.verbs // [] | index("get")) != null or (.verbs // [] | index("list")) != null
+         or (.verbs // [] | index("watch")) != null or (.verbs // [] | index("*")) != null)
+      ] | any
+    )
+  | "\(.metadata.namespace)|\(.metadata.name)"
+')
+
+_CHECK14_TARGETS=()
 for TARGET_NS in "${SYSTEM_CONFIGMAP_NAMESPACES[@]}"; do
-  # Skip if namespace does not exist
-  if ! $K get ns "$TARGET_NS" >/dev/null 2>&1; then
+  if [[ -n "${_NS_PRESENT[$TARGET_NS]:-}" ]]; then
+    _CHECK14_TARGETS+=("$TARGET_NS")
+    _CHECK14_TARGET_SET["$TARGET_NS"]=1
+  else
     [[ $QUIET -eq 0 ]] && echo "  (skip: namespace $TARGET_NS not present)"
-    continue
   fi
+done
 
+# RoleBindings: per present target namespace
+for TARGET_NS in "${_CHECK14_TARGETS[@]}"; do
   echo "  Checking RoleBindings in $TARGET_NS…"
-  echo "$ALL_RB" | jq -rc --arg ns "$TARGET_NS" '
-      .items[] | select(.metadata.namespace == $ns) | . as $rb
-      | .roleRef as $ref
-      | {binding:$rb.metadata.name, refKind:$ref.kind, refName:$ref.name, subjects:($rb.subjects // [])}
-    ' \
-  | while IFS= read -r json; do
-      refKind=$(echo "$json" | jq -r '.refKind')
-      refName=$(echo "$json" | jq -r '.refName')
-
-      # Resolve rules from prefetch (no per-binding get role/clusterrole)
-      if [[ "$refKind" == "Role" ]]; then
-        rules=$(echo "$ALL_ROLES_AND_CR" | jq -c --arg n "$refName" --arg ns "$TARGET_NS" '.items[] | select(.kind=="Role" and .metadata.name==$n and .metadata.namespace==$ns)' | head -n1)
-      else
-        rules=$(echo "$ALL_ROLES_AND_CR" | jq -c --arg n "$refName" '.items[] | select(.kind=="ClusterRole" and .metadata.name==$n)' | head -n1)
-      fi
-      [[ -z "$rules" ]] && continue
-
-      # Does this role grant get/list/watch/* on configmaps?
-      has_configmaps=$(echo "$rules" | jq -e '
-        [.rules[]? |
-           ((.resources // [] | index("configmaps")) != null or (.resources // [] | index("*")) != null)
-           and
-           ((.verbs // [] | index("get")) != null or (.verbs // [] | index("list")) != null
-            or (.verbs // [] | index("watch")) != null or (.verbs // [] | index("*")) != null)
-        ] | any
-      ' >/dev/null && echo yes || echo no)
-      [[ "$has_configmaps" == "no" ]] && continue
-
-      # Emit subjects; apply same filtering policy as the rest of the script
-      echo "$json" \
-      | jq -r '
-          .binding as $b |
-          .subjects[]? |
-          "\(.kind) \(.name) (ns: \(.namespace // "-")) via RoleBinding=\($b)"
-      ' | while read -r subj; do
-          subj_ns=$(echo "$subj" | sed -n 's/.*(ns: \(.*\)).*/\1/p')
-          subj_name=$(echo "$subj" | awk '{print $2}')
-          is_excluded_ns "$subj_ns" && continue
-          [[ "$subj_name" == system:* ]] && continue
-          is_baseline_identity "$subj_name" && continue
-          echo "    * $subj"
-        done
+  while IFS=$'\t' read -r binding refKind refName subjects_json; do
+    [[ -z "${binding:-}" ]] && continue
+    if [[ "$refKind" == "Role" ]]; then
+      [[ -n "${_CM_READ_ROLE_SET[${TARGET_NS}|${refName}]:-}" ]] || continue
+    else
+      [[ -n "${_CM_READ_CR_SET[$refName]:-}" ]] || continue
+    fi
+    echo "$subjects_json" | jq -r --arg tns "$TARGET_NS" --arg b "$binding" '
+      .[]? |
+      "\(.kind) \(.name) (ns: \(.namespace // $tns)) via RoleBinding=\($b)"
+    ' | while read -r subj; do
+      [[ -z "$subj" ]] && continue
+      subj_ns=$(echo "$subj" | sed -n 's/.*(ns: \(.*\)).*/\1/p')
+      subj_name=$(echo "$subj" | awk '{print $2}')
+      if [[ "$subj_ns" != "$TARGET_NS" ]] && is_excluded_ns "$subj_ns"; then continue; fi
+      [[ "$subj_name" == system:* ]] && continue
+      is_baseline_identity "$subj_name" && continue
+      echo "    * $subj"
     done
-  echo
-
-  echo "  Checking ClusterRoleBindings affecting $TARGET_NS…"
-  echo "$ALL_CRB" | jq -rc '
-      .items[] | . as $crb
-      | {binding:$crb.metadata.name, refName:$crb.roleRef.name, subjects:($crb.subjects // [])}
-    ' \
-  | while IFS= read -r json; do
-      ref=$(echo "$json" | jq -r '.refName')
-      rules=$(echo "$ALL_ROLES_AND_CR" | jq -c --arg n "$ref" '.items[] | select(.kind=="ClusterRole" and .metadata.name==$n)' | head -n1)
-      [[ -z "$rules" ]] && continue
-
-      has_configmaps=$(echo "$rules" | jq -e '
-        [.rules[]? |
-            ((.resources // [] | index("configmaps")) != null or (.resources // [] | index("*")) != null)
-            and
-            ((.verbs // [] | index("get")) != null or (.verbs // [] | index("list")) != null
-             or (.verbs // [] | index("watch")) != null or (.verbs // [] | index("*")) != null)
-        ] | any
-      ' >/dev/null && echo yes || echo no)
-      [[ "$has_configmaps" == "no" ]] && continue
-
-      echo "$json" \
-      | jq -r '
-          .binding as $b |
-          .subjects[]? |
-          "\(.kind) \(.name) (ns: \(.namespace // "-")) via ClusterRoleBinding=\($b)"
-      ' | while read -r subj; do
-          subj_ns=$(echo "$subj" | sed -n 's/.*(ns: \(.*\)).*/\1/p')
-          subj_name=$(echo "$subj" | awk '{print $2}')
-          is_excluded_ns "$subj_ns" && continue
-          [[ "$subj_name" == system:* ]] && continue
-          is_baseline_identity "$subj_name" && continue
-          echo "    * $subj"
-        done
-    done
+  done < <(echo "$ALL_RB" | jq -r --arg ns "$TARGET_NS" '
+      .items[] | select(.metadata.namespace == $ns)
+      | [.metadata.name, .roleRef.kind, .roleRef.name, ((.subjects // []) | tojson)]
+      | @tsv
+    ')
   echo
 done
+
+# ClusterRoleBindings: once (same grants apply to every target ns — do not re-scan × N)
+if [[ ${#_CHECK14_TARGETS[@]} -gt 0 ]]; then
+  echo "  Checking ClusterRoleBindings affecting: ${_CHECK14_TARGETS[*]}…"
+  _tns0="${_CHECK14_TARGETS[0]}"
+  while IFS=$'\t' read -r binding refName subjects_json; do
+    [[ -z "${binding:-}" ]] && continue
+    [[ -n "${_CM_READ_CR_SET[$refName]:-}" ]] || continue
+    echo "$subjects_json" | jq -r --arg tns "$_tns0" --arg b "$binding" '
+      .[]? |
+      "\(.kind) \(.name) (ns: \(.namespace // $tns)) via ClusterRoleBinding=\($b)"
+    ' | while read -r subj; do
+      [[ -z "$subj" ]] && continue
+      subj_ns=$(echo "$subj" | sed -n 's/.*(ns: \(.*\)).*/\1/p')
+      subj_name=$(echo "$subj" | awk '{print $2}')
+      # Keep subjects in any audited target ns; drop other excluded system ns
+      if [[ -z "${_CHECK14_TARGET_SET[$subj_ns]:-}" ]] && is_excluded_ns "$subj_ns"; then continue; fi
+      [[ "$subj_name" == system:* ]] && continue
+      is_baseline_identity "$subj_name" && continue
+      echo "    * $subj"
+    done
+  done < <(echo "$ALL_CRB" | jq -r '
+      .items[]
+      | select(.roleRef.kind == "ClusterRole")
+      | [.metadata.name, .roleRef.name, ((.subjects // []) | tojson)]
+      | @tsv
+    ')
+  echo
+fi
+unset _CM_READ_CR_SET _CM_READ_ROLE_SET _NS_PRESENT _CHECK14_TARGET_SET _CHECK14_TARGETS _tns0 _n
 fi
 
 # Check 15: ServiceAccount token minting
@@ -1124,7 +1145,7 @@ if should_run 16; then
           split(line,t," ")
           kd=t[1]; gsub(/^\(/,"",kd); gsub(/\)$/,"",kd)
           nm=t[2]
-          ns="-"; if (match(line, /\(ns: ([^)]+)\)/, m)) ns=m[1]
+          ns="-"; if (match(line, /\(ns: [^)]+\)/)) ns=substr(line, RSTART+5, RLENGTH-6)
           return kd SUBSEP nm SUBSEP ns
         }
         {
@@ -1182,7 +1203,7 @@ if should_run 17; then
     echo
   else
     echo " Potentially sensitive CRDs:"
-    echo "$SUS_CRDS" | sed 's/^/   - /'
+    echo "   - ${SUS_CRDS//$'\n'/$'\n'   - }"
     echo
 
     # 2) Always enumerate RBAC readers (flag removed)
@@ -1310,7 +1331,7 @@ if should_run 17; then
             split(line,t," ")
             kd=t[1]; gsub(/^\(/,"",kd); gsub(/\)$/,"",kd)
             nm=t[2]
-            ns="-"; if (match(line, /\(ns: ([^)]+)\)/, m)) ns=m[1]
+            ns="-"; if (match(line, /\(ns: [^)]+\)/)) ns=substr(line, RSTART+5, RLENGTH-6)
             return kd SUBSEP nm SUBSEP ns
           }
           {
@@ -1910,5 +1931,15 @@ if should_run 19; then
   echo
 fi
 
-# All checks complete
-echo "===== RBAC Audit Complete (Vanilla) ====="
+# Compute and display total execution time in HH:MM:SS.mmm format
+END_TIME_NS=$(date +%s%N)
+DURATION_NS=$((END_TIME_NS - START_TIME_NS))
+DURATION_MS=$((DURATION_NS / 1000000))
+MS=$((DURATION_MS % 1000))
+SEC=$(( (DURATION_MS / 1000) % 60 ))
+MIN=$(( (DURATION_MS / 60000) % 60 ))
+HOUR=$(( DURATION_MS / 3600000 ))
+
+printf "===== RBAC Audit Complete (Vanilla) =====\n"
+printf "Execution time: %02d:%02d:%02d.%03d (HH:MM:SS.mmm)\n" \
+       "$HOUR" "$MIN" "$SEC" "$MS"

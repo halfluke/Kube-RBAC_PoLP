@@ -200,9 +200,9 @@ START_TIME_NS=$(date +%s%N)
 # • Allowlisted roles are expected controller noise.
 # • AKS check 2 (optional): az on PATH + AKS_RESOURCE_GROUP, AKS_CLUSTER_NAME; optional
 #   AKS_SUBSCRIPTION_ID (else active subscription from `az account show`). Lists flagged Azure roles
-#   returned for the managed cluster ARM scope (and descendant scopes per `az role assignment list --all`
-#   for your CLI version)—not a full map of “who can admin the cluster in Azure” (e.g. RG/subscription
-#   assignments may not appear). Does not replace Azure Policy / Entra reviews.
+#   returned for the managed cluster ARM scope (plus inherited parent scopes via
+#   `az role assignment list --scope … --include-inherited`). Not a full map of “who can admin the
+#   cluster in Azure”. Does not replace Azure Policy / Entra reviews.
 # • AKS checks 20–21 skip curated AKS ClusterRoleBinding names unless
 #   AKS_INCLUDE_MANAGED_DEFAULT_BINDINGS=1. Check 22 flags Azure WI-annotated SAs with risky RBAC.
 #
@@ -726,23 +726,33 @@ get_subjects_for_role() {
 
   local subjects
 
-  if [[ "$kind" == "ClusterRole" ]]; then
-    # Lookup subjects bound to this ClusterRole via $ALL_CRB
-    subjects=$(echo "$ALL_CRB" \
+  if [[ "$ns" == "cluster" || "$kind" == "ClusterRole" ]]; then
+    # ClusterRoles can be bound via ClusterRoleBindings OR via RoleBindings in any namespace
+    local crb_subjects rb_subjects
+    crb_subjects=$(echo "$ALL_CRB" \
       | jq -r --arg ROLE "$name" '
           .items[]
-          | select(.roleRef.name == $ROLE)
+          | select(.roleRef.kind == "ClusterRole" and .roleRef.name == $ROLE)
           | . as $b
           | (.subjects // [])[]?
           | {kind:.kind,name:.name,namespace:(.namespace//"-"),binding:($b.metadata.name)}
-      ' | jq -s 'unique_by(.kind + .name + .namespace + .binding)')
+      ' | jq -s 'unique_by(.kind + .name + .namespace + .binding)' || echo '[]')
+    rb_subjects=$(echo "$ALL_RB" \
+      | jq -r --arg ROLE "$name" '
+          .items[]
+          | select(.roleRef.kind == "ClusterRole" and .roleRef.name == $ROLE)
+          | . as $b
+          | (.subjects // [])[]?
+          | {kind:.kind,name:.name,namespace:(.namespace//($b.metadata.namespace//"-")),binding:($b.metadata.name)}
+      ' | jq -s 'unique_by(.kind + .name + .namespace + .binding)' || echo '[]')
+    subjects=$(printf '%s\n%s\n' "$crb_subjects" "$rb_subjects" \
+      | jq -s 'add | unique_by(.kind + .name + .namespace + .binding)')
   else
-    # Lookup subjects bound to this namespaced Role via $ALL_RB
+    # Namespaced Role: only RoleBindings that reference this Role (not a same-named ClusterRole)
     subjects=$(echo "$ALL_RB" \
       | jq -r --arg ROLE "$name" --arg NS "$ns" '
           .items[]
-          | select(.metadata.namespace == $NS)
-          | select(.roleRef.name == $ROLE)
+          | select(.metadata.namespace == $NS and .roleRef.kind == "Role" and .roleRef.name == $ROLE)
           | . as $b
           | (.subjects // [])[]?
           | {kind:.kind,name:.name,namespace:(.namespace//"-"),binding:($b.metadata.name)}
@@ -783,8 +793,11 @@ check_permission() {
     echo "  Attack path: ${ATTACK_PATH[$ap_key]}"
   fi
 
+  if [[ -z "$ALL_ROLES_AND_CR" ]]; then
+    ALL_ROLES_AND_CR="$($K get clusterrole,role -A -o json 2>/dev/null || echo '{"items": []}')"
+  fi
   matches=$(
-    $K get clusterrole,role -A -o json \
+    echo "$ALL_ROLES_AND_CR" \
     | jq -r --arg verbs "$verbs_in" --arg res "$resource" '
       def anyWanted($arr; $verbs):
         ($verbs | split(",") | map(select(. != ""))) as $want
@@ -923,7 +936,8 @@ if should_run 1; then
 fi
 
 # Check 2: Optional Azure RBAC slice for the managed cluster resource (analogue to EKS aws-auth / GKE cluster IAM).
-# Not exhaustive for Azure admin paths: parent RG/subscription roles may be omitted; --all follows Azure CLI semantics.
+# Not exhaustive for Azure admin paths. Uses --include-inherited so subscription/RG roles that
+# apply to the cluster surface; --scope + --all is rejected by Azure CLI 2.88+.
 # Requires: az on PATH, AKS_RESOURCE_GROUP, AKS_CLUSTER_NAME; optional AKS_SUBSCRIPTION_ID (else active subscription from az account show).
 if should_run 2; then
   echo "2: Azure RBAC on cluster resource (optional — high-privilege role assignments)"
@@ -944,8 +958,19 @@ if should_run 2; then
         echo " (Check 2 scope: assignments az returns for this cluster resource; not all Azure paths to cluster admin—see script header.)"
       fi
       ra_json=""
-      if ! ra_json=$(az role assignment list --scope "$scope" --all -o json 2>/dev/null); then
+      # Prefer inherited assignments at cluster scope. Fall back for older CLIs that used --all.
+      if ! ra_json=$(az role assignment list --scope "$scope" --include-inherited -o json 2>/dev/null); then
         ra_json=""
+      fi
+      if [[ -z "$ra_json" ]]; then
+        if ! ra_json=$(az role assignment list --scope "$scope" --all -o json 2>/dev/null); then
+          ra_json=""
+        fi
+      fi
+      if [[ -z "$ra_json" ]]; then
+        if ! ra_json=$(az role assignment list --scope "$scope" -o json 2>/dev/null); then
+          ra_json=""
+        fi
       fi
       if [[ -z "$ra_json" ]]; then
         if [[ $QUIET -eq 0 ]]; then
@@ -1013,7 +1038,7 @@ if should_run 3; then
       if [[ $QUIET -eq 0 ]]; then echo "  ✔ OK"; fi
     else
       echo "  ⚠ VIOLATION: $group has cluster-admin:"
-      echo "$hits" | sed 's/^/   - /'
+      echo "   - ${hits//$'\n'/$'\n'   - }"
     fi
   }
   for grp in system:authenticated system:unauthenticated system:anonymous system:serviceaccounts; do
@@ -1143,11 +1168,11 @@ fi
 if should_run 15; then
   echo "15: Read access to kube-system configmaps (RoleBindings and ClusterRoleBindings)"
 
-  # Pre-fetch Roles in kube-system and ClusterRoles once
-  ROLES_JSON=$($K get role -n kube-system -o json 2>/dev/null || echo '{"items":[]}')
-  CROLE_JSON=$($K get clusterrole -o json 2>/dev/null || echo '{"items":[]}')
-  RB_JSON=$($K get rolebinding -n kube-system -o json 2>/dev/null || echo '{"items":[]}')
-  CRB_JSON=$($K get clusterrolebinding -o json 2>/dev/null || echo '{"items":[]}')
+  # Use startup RBAC cache (no extra kubectl for roles/bindings)
+  ROLES_JSON=$(echo "$ALL_ROLES_AND_CR" | jq '{items: [.items[] | select(.kind=="Role" and .metadata.namespace=="kube-system")]}')
+  CROLE_JSON=$(echo "$ALL_ROLES_AND_CR" | jq '{items: [.items[] | select(.kind=="ClusterRole")]}')
+  RB_JSON=$(echo "$ALL_RB" | jq '{items: [.items[] | select(.metadata.namespace=="kube-system")]}')
+  CRB_JSON="$ALL_CRB"
 
   # Build lookup sets of Role/ClusterRole names that grant get|list|watch|* on configmaps
   ALLOW_ROLES=$(echo "$ROLES_JSON" | jq -r '
@@ -1239,7 +1264,7 @@ fi
 if should_run 17; then
   echo "17: Enhanced wildcard usage (arrays, apiGroups, nonResourceURLs)"
   wild_rules=$(
-    $K get clusterrole,role -A -o json 2>/dev/null \
+    echo "$ALL_ROLES_AND_CR" \
     | jq -r '
         def wild_rule($r):
           ((($r.verbs // [])          | index("*")) or
@@ -1464,7 +1489,7 @@ if should_run 18; then
           split(line,t," ")
           kd=t[1]; gsub(/^\(/,"",kd); gsub(/\)$/,"",kd)
           nm=t[2]
-          ns="-"; if (match(line, /\(ns: ([^)]+)\)/, m)) ns=m[1]
+          ns="-"; if (match(line, /\(ns: [^)]+\)/)) ns=substr(line, RSTART+5, RLENGTH-6)
           return kd SUBSEP nm SUBSEP ns
         }
         function bg_note(nm){
@@ -1531,7 +1556,7 @@ if should_run 19; then
     echo
   else
     echo " Potentially sensitive CRDs:"
-    echo "$SUS_CRDS" | sed 's/^/   - /'
+    echo "   - ${SUS_CRDS//$'\n'/$'\n'   - }"
     echo
 
     # 2) Always enumerate RBAC readers (flag removed)
@@ -1659,7 +1684,7 @@ if should_run 19; then
             split(line,t," ")
             kd=t[1]; gsub(/^\(/,"",kd); gsub(/\)$/,"",kd)
             nm=t[2]
-            ns="-"; if (match(line, /\(ns: ([^)]+)\)/, m)) ns=m[1]
+            ns="-"; if (match(line, /\(ns: [^)]+\)/)) ns=substr(line, RSTART+5, RLENGTH-6)
             return kd SUBSEP nm SUBSEP ns
           }
           function bg_note(nm){

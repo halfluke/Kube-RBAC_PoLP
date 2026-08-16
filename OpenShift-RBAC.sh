@@ -1251,7 +1251,7 @@ if should_run 17; then
     echo
   else
     echo " Potentially sensitive CRDs:"
-    echo "$SUS_CRDS" | sed 's/^/   - /'
+    echo "   - ${SUS_CRDS//$'\n'/$'\n'   - }"
     echo
 
     # 2) Always enumerate RBAC readers (flag removed)
@@ -1279,7 +1279,7 @@ if should_run 17; then
       [[ -z "$filtered" ]] && continue
       _wc_any=1
       echo "     - $kind/$name (ns: ${ns})"
-      echo "$filtered" | sed 's/^/       * /'
+      echo "       * ${filtered//$'\n'/$'\n'       * }"
     done < <(echo "$ALL_ROLES_AND_CR" | jq -r '
       .items[] as $role
       | ($role.rules // []) as $rules

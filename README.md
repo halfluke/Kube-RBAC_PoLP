@@ -66,7 +66,7 @@ Each folder under `terraform/` is **independent**. Always run Terraform **from t
 
 | Cloud | Before `terraform apply` |
 |-------|---------------------------|
-| **Azure (AKS)** | `az login` → `az account show` (switch with `az account set --subscription <id>` if needed) |
+| **Azure (AKS)** | `az login` → `az account show` (switch with `az account set --subscription <id>` if needed). If creates fail with MFA / `RequestDisallowedByAzure`, use a [service principal](#azure-mfa-blocks-aks-terraform-requestdisallowedbyazure) instead. |
 | **AWS (EKS)** | `aws configure` or `AWS_PROFILE=...` |
 | **GCP (GKE)** | `gcloud auth login` and `gcloud auth application-default login`; enable billing + Container API on your project |
 
@@ -284,6 +284,84 @@ See each script’s header for flags.
 - **EKS:** `aws eks update-kubeconfig --name … --region …` must use the **same `aws_region`** as Terraform.
 - **AKS:** wrong subscription → `az account set --subscription <id>` then get-credentials again.
 
+### Azure MFA blocks AKS Terraform (`RequestDisallowedByAzure`)
+
+**Symptom:** `az login` as your user works, and reads often work (`az group list`, `az account show`), but `terraform apply` / resource **create, update, or delete** fails with something like:
+
+```text
+RequestDisallowedByAzure: … must authenticate through MFA …
+```
+
+(or policy text pointing at `aka.ms/MFAforAzure`).
+
+**What’s going on**
+
+Microsoft is enforcing MFA for Azure **resource management** (ARM Phase 2) on **user** identities. Your CLI session can still get an ARM token that only proves password login (`amr: ["pwd"]` — no `mfa`). Reads may succeed; writes are denied.
+
+On personal Microsoft accounts (`@outlook.com` / `@live.com`) without **Entra ID P1/P2**, you usually **cannot** use Conditional Access to force MFA at `az login`. Entra also may not re-prompt for MFA for a long window (“remember MFA” / session lifetime). Clearing `~/.azure` and logging in again often still yields a password-only token. The CLI `--claims-challenge` path only helps if the error returns a challenge blob (many deny errors do not).
+
+**Workload identities are exempt:** service principals and managed identities are **not** subject to this user-MFA rule. For a personal / free-tier lab, a **service principal with Contributor on the subscription** is the practical workaround.
+
+**Workaround: service principal for Terraform**
+
+1. Portal → correct **directory** (the one that owns your subscription — check **Directory (tenant) ID** on the subscription Overview).
+2. **Microsoft Entra ID → App registrations → New registration** → create an app.
+3. **Certificates & secrets → New client secret** → copy the secret **Value** immediately (not the Secret ID). You cannot view the Value again later.
+4. **Subscriptions → your sub → Access control (IAM) → Add role assignment → Contributor** → assign to that app (search by name or Application ID).
+5. From the app **Overview**, note:
+   - **Application (client) ID** → `ARM_CLIENT_ID` (a GUID)
+   - **Directory (tenant) ID** → `ARM_TENANT_ID`
+   - Secret **Value** → `ARM_CLIENT_SECRET` (not Secret ID, not Object ID)
+6. In the same shell you will run Terraform:
+
+```bash
+export ARM_CLIENT_ID="<Application (client) ID>"
+export ARM_CLIENT_SECRET="<client secret Value>"
+export ARM_TENANT_ID="<Directory (tenant) ID>"
+export ARM_SUBSCRIPTION_ID="<subscription GUID>"
+
+az login --service-principal \
+  -u "$ARM_CLIENT_ID" \
+  -p "$ARM_CLIENT_SECRET" \
+  --tenant "$ARM_TENANT_ID"
+az account set --subscription "$ARM_SUBSCRIPTION_ID"
+
+cd terraform/aks
+terraform init
+terraform apply
+```
+
+The AzureRM provider also reads `ARM_*` directly; keep them exported for the whole Terraform run — including **`terraform destroy`** (destroy is also a write and hits the same MFA gate).
+
+**Common mistakes**
+
+| You used… | Result |
+|-----------|--------|
+| Secret **Value** as `-u` / `ARM_CLIENT_ID` | `AADSTS700016` (app not found) |
+| Secret **ID** as client ID or secret | Login fails or wrong credential |
+| App **Object ID** as client ID | `AADSTS700016` |
+| App created in a **different Entra directory** than the subscription | `AADSTS700016` for that tenant |
+
+**Optional “proper” user-login fix:** Entra ID P1/P2 + Conditional Access requiring MFA for **Windows Azure Service Management API** / Azure Resource Manager, so `az login` itself gets an MFA-stamped token. Without P1/P2, that path is unavailable (“insufficient licensing”).
+
+**Cleanup after the lab:** `terraform destroy`, then delete the client secret (or the app registration) and remove the Contributor assignment. Treat the secret like a powerful password.
+
+**Verify a user token has MFA** (optional; needs `az login` as a user):
+
+```bash
+python3 - <<'PY'
+import json, base64, subprocess
+tok = json.loads(subprocess.check_output(
+    ["az", "account", "get-access-token",
+     "--resource", "https://management.azure.com/", "-o", "json"]))["accessToken"]
+pad = tok.split(".")[1] + "=" * (-len(tok.split(".")[1]) % 4)
+claims = json.loads(base64.urlsafe_b64decode(pad))
+print("amr:", claims.get("amr"), "mfa:", "mfa" in (claims.get("amr") or []))
+PY
+```
+
+If `mfa` is `False`, user-based Terraform creates will keep failing under Phase 2 enforcement.
+
 ### Terraform `plan` hangs or ends with Resource Provider registration
 
 **Symptom:** `plan` runs many minutes with little output, or after Ctrl+C you see  
@@ -385,12 +463,14 @@ oc login https://api.crc.testing:6443 -u developer -p developer --insecure-skip-
 
 ### RBAC Check 2 missing or “skipped” (GKE / AKS)
 
-Check 2 needs **cloud env vars** in the same shell as the script:
+Check 2 needs **cloud env vars** in the same shell as the script. Run `terraform output` **from the stack directory** (e.g. `terraform/aks`), not the repo root — otherwise the exports are empty and Check 2 prints “not run”.
 
 ```bash
-# AKS (from terraform/aks after apply)
+# AKS (from terraform/aks after apply; az must still be logged in — user or service principal)
 export AKS_RESOURCE_GROUP="$(terraform output -raw resource_group_name)"
 export AKS_CLUSTER_NAME="$(terraform output -raw cluster_name)"
+cd ../..   # repo root
+./AKS-rbac.sh --checks=2
 
 # GKE Check 2 only needs the project (from terraform/gke)
 export GKE_PROJECT="$(terraform output -raw project_id)"
@@ -398,6 +478,8 @@ export GKE_PROJECT="$(terraform output -raw project_id)"
 # export GKE_CLUSTER_NAME="$(terraform output -raw cluster_name)"
 # export GKE_LOCATION="$(terraform output -raw zone)"
 ```
+
+If AKS Check 2 says it **could not list** role assignments: confirm `az account show` works and the identity has at least Reader on the subscription/cluster. This repo uses `az role assignment list --scope … --include-inherited` (Azure CLI 2.88+ rejects combining `--scope` with `--all`).
 
 Also install **`gke-gcloud-auth-plugin`** (`sudo apt install google-cloud-cli-gke-gcloud-auth-plugin` when gcloud is from apt) so Terraform’s Kubernetes provider and kubectl can authenticate to GKE.
 
@@ -432,7 +514,7 @@ Not a full cloud IAM audit — only a **small, documented slice**:
 
 - **EKS:** `aws-auth` → `system:masters`, plus Access Entries with `AmazonEKSClusterAdminPolicy` / `AmazonEKSAdminPolicy`  
 - **GKE:** project IAM (`Owner` / `Editor` / `container.clusterAdmin` / `container.admin` on the GCP project; GKE has no cluster-resource `get-iam-policy`)
-- **AKS:** Azure role assignments on the AKS cluster resource
+- **AKS:** Azure role assignments on the AKS cluster resource (including inherited subscription/RG roles via `--include-inherited`)
 
 ### Known platform break-glass (annotated in output)
 
