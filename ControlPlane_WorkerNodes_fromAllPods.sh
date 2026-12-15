@@ -1,4 +1,7 @@
 #!/bin/bash
+# Patched 2026-12-15: distinguish kubectl exec Forbidden (pods/exec) vs missing curl/timeout in pods.
+# Patched 2026-12-15b: capture kubectl stdout+stderr; sh -c probe; container -c; auth can-i preflight.
+# Upstream: halfluke/Kube-RBAC_PoLP ControlPlane_WorkerNodes_fromAllPods.sh
 set -eu
 
 # --- Configuration ---
@@ -9,7 +12,7 @@ CONNECT_TIMEOUT=3
 OUTPUT_MODE="human"
 NAMESPACE_FILTER_RAW=""
 MAX_PODS=0
-TRUNCATE_LIMIT=120
+TRUNCATE_LIMIT=1024
 CHECK_IMDS_CREDS=0
 # --- End Configuration ---
 
@@ -77,6 +80,11 @@ TOTAL_PODS_CONSIDERED=0
 TOTAL_PODS_TESTED=0
 TOTAL_PODS_SKIPPED=0
 TOTAL_PODS_SAMPLED_OUT=0
+EXEC_FORBIDDEN_CLUSTER=0
+LAST_EXEC_FORBIDDEN_DETAIL=""
+EXEC_AUTH_CAN_I_SNAPSHOT=""
+CLASSIFY_POD_EXEC_ACCESS_RESULT=""
+CURRENT_SRC_CONTAINER=""
 
 contains_exact_ip() {
     local needle="${1:-}"
@@ -108,13 +116,93 @@ classify_connectivity_code() {
     esac
 }
 
+kcli_pod_exec_raw() {
+    local src_namespace="${1:-}" src_name="${2:-}"
+    shift 2
+    if [[ -n "$CURRENT_SRC_CONTAINER" ]]; then
+        "$KCLI" exec -n "$src_namespace" "$src_name" -c "$CURRENT_SRC_CONTAINER" -- "$@"
+    else
+        "$KCLI" exec -n "$src_namespace" "$src_name" -- "$@"
+    fi
+}
+
 run_exec_probe() {
     local src_namespace="${1:-}" src_name="${2:-}" cmd="${3:-}"
     set +e
-    "$KCLI" exec -n "$src_namespace" "$src_name" -- sh -c "$cmd" >/dev/null 2>&1
+    kcli_pod_exec_raw "$src_namespace" "$src_name" sh -c "$cmd" >/dev/null 2>&1
     local rc=$?
     set -e
     echo "$rc"
+}
+
+exec_auth_error_detail() {
+    local blob="${1:-}"
+    local line
+    line=$(printf "%s" "$blob" | tr -d '\r' | grep -v '^[[:space:]]*$' | head -n 1)
+    if [[ -z "$line" ]]; then
+        line="kubectl exec failed (no output from kubectl)"
+    fi
+    printf "%s" "$line"
+}
+
+is_exec_auth_denied_message() {
+    local blob="${1:-}"
+    grep -qiE 'forbidden|pods/exec|cannot create resource|container\.pods\.exec|unauthorized|user .* cannot|does not have permission' <<<"$blob"
+}
+
+# classify_pod_exec_access: minimal in-pod sh probe; distinguish IAM/RBAC denial vs other errors.
+# Prints: EXEC_OK | EXEC_FORBIDDEN | EXEC_ERROR
+# Note: kubectl often prints API errors on stdout, not stderr.
+classify_pod_exec_access() {
+    local src_namespace="${1:-}" src_name="${2:-}"
+    local out_file
+    out_file=$(mktemp)
+    set +e
+    kcli_pod_exec_raw "$src_namespace" "$src_name" sh -c ':' >"$out_file" 2>&1
+    local rc=$?
+    set -e
+    local out_blob
+    out_blob=$(cat "$out_file")
+    rm -f "$out_file"
+    if [[ $rc -eq 0 ]]; then
+        CLASSIFY_POD_EXEC_ACCESS_RESULT="EXEC_OK"
+        return 0
+    fi
+    LAST_EXEC_FORBIDDEN_DETAIL=$(exec_auth_error_detail "$out_blob")
+    if is_exec_auth_denied_message "$out_blob"; then
+        if [[ -z "$LAST_EXEC_FORBIDDEN_DETAIL" ]] || [[ "$LAST_EXEC_FORBIDDEN_DETAIL" == "kubectl exec failed (no output from kubectl)" ]]; then
+            LAST_EXEC_FORBIDDEN_DETAIL="$out_blob"
+            LAST_EXEC_FORBIDDEN_DETAIL=$(exec_auth_error_detail "$LAST_EXEC_FORBIDDEN_DETAIL")
+        fi
+        CLASSIFY_POD_EXEC_ACCESS_RESULT="EXEC_FORBIDDEN"
+        return 0
+    fi
+    LAST_EXEC_FORBIDDEN_DETAIL="${LAST_EXEC_FORBIDDEN_DETAIL} (rc=$rc)"
+    CLASSIFY_POD_EXEC_ACCESS_RESULT="EXEC_ERROR"
+    return 0
+}
+
+probe_cluster_exec_permission() {
+    local probe_ns="${1:-}"
+    if [[ -z "$probe_ns" ]]; then
+        return 0
+    fi
+    set +e
+    local can_i msg
+    can_i=$("$KCLI" auth can-i create pods/exec -n "$probe_ns" 2>&1)
+    local rc=$?
+    set -e
+    msg=$(exec_auth_error_detail "$can_i")
+    EXEC_AUTH_CAN_I_SNAPSHOT="kubectl auth can-i create pods/exec -n ${probe_ns}: $(printf "%s" "$can_i" | tr '\n' ' ' | sed 's/  */ /g' | sed 's/^ //;s/ $//')"
+    if [[ "$can_i" == "no" ]] || grep -qE '^no($|[[:space:]])' <<<"$can_i" || is_exec_auth_denied_message "$can_i"; then
+        EXEC_FORBIDDEN_CLUSTER=1
+        LAST_EXEC_FORBIDDEN_DETAIL="kubectl auth can-i create pods/exec -n ${probe_ns}: ${msg}"
+        return 0
+    fi
+    if [[ $rc -ne 0 ]] && is_exec_auth_denied_message "$can_i"; then
+        EXEC_FORBIDDEN_CLUSTER=1
+        LAST_EXEC_FORBIDDEN_DETAIL="$msg"
+    fi
 }
 
 resolve_node_role() {
@@ -133,6 +221,14 @@ truncate_value() {
     else
         printf "%s...(+truncated)" "${val:0:$TRUNCATE_LIMIT}"
     fi
+}
+
+exec_forbidden_detail_text() {
+  local detail="${LAST_EXEC_FORBIDDEN_DETAIL:-}"
+  if [[ -z "$detail" ]] || [[ "$detail" == "kubectl exec failed (no output from kubectl)" ]]; then
+    detail="${EXEC_AUTH_CAN_I_SNAPSHOT:-}"
+  fi
+  truncate_value "$detail"
 }
 
 emit_finding() {
@@ -274,7 +370,7 @@ EOS
 
     set +e
     local out
-    out=$("$KCLI" exec -n "$src_namespace" "$src_name" -- sh -c "$probe_script" 2>/dev/null)
+    out=$(kcli_pod_exec_raw "$src_namespace" "$src_name" sh -c "$probe_script" 2>/dev/null)
     local exec_rc=$?
     set -e
 
@@ -338,7 +434,7 @@ test_auth_status_https() {
     fi
     set +e
     local http_out
-    http_out=$("$KCLI" exec -n "$src_namespace" "$src_name" -- sh -c "$code_cmd" 2>/dev/null)
+    http_out=$(kcli_pod_exec_raw "$src_namespace" "$src_name" sh -c "$code_cmd" 2>/dev/null)
     local http_cmd_rc=$?
     set -e
 
@@ -451,7 +547,9 @@ if [[ "$OUTPUT_MODE" == "human" ]]; then
     echo "- DENIED_WITHOUT_CREDS: reachable but denied by TLS/auth/path constraints."
     echo "- BLOCKED_OR_UNREACHABLE: network path blocked, timed out, or no route."
     echo "- TEST_ERROR: probe could not be completed reliably."
-    echo "- SKIPPED: source pod missing required probe tools (curl/timeout)."
+    echo "- EXEC_FORBIDDEN: kubectl exec denied (IAM container.pods.exec or RBAC create on pods/exec)."
+    echo "- EXEC_ERROR: kubectl exec failed for reasons other than authorization."
+    echo "- SKIPPED: exec allowed but source pod missing required probe tools (curl/timeout)."
     echo "- NETPOL_* fields are based on Kubernetes native NetworkPolicy objects only (networking.k8s.io/v1)."
     echo "  They do not include CNI-specific policy engines (for example Calico GlobalNetworkPolicy)."
     echo "Connectivity/transport code mapping:"
@@ -506,7 +604,13 @@ mapfile -t RUNNING_PODS < <(echo "$PODS_JSON" | jq -rc --argjson ns_filter "$NAM
   .items[]
   | select(.status.phase=="Running")
   | select(($ns_filter|length)==0 or (.metadata.namespace as $n | any($ns_filter[]; . == $n)))
-  | [.metadata.namespace, .metadata.name, (.spec.hostNetwork // false), (.spec.serviceAccountName // "default"), (.metadata.labels // {})]
+  | . as $p
+  | (
+      ($p.status.containerStatuses // [])
+      | map(select(.state.running != null))
+      | if length > 0 then .[0].name else ($p.spec.containers[0].name // "") end
+    ) as $cname
+  | [$p.metadata.namespace, $p.metadata.name, ($p.spec.hostNetwork // false), ($p.spec.serviceAccountName // "default"), ($p.metadata.labels // {}), $cname]
   | @base64
 ')
 
@@ -516,6 +620,12 @@ if [[ "$MAX_PODS" -gt 0 ]] && [[ ${#RUNNING_PODS[@]} -gt "$MAX_PODS" ]]; then
     RUNNING_PODS=("${RUNNING_PODS[@]:0:$MAX_PODS}")
 fi
 
+if [[ ${#RUNNING_PODS[@]} -gt 0 ]]; then
+    _first_pod_data=$(printf "%s" "${RUNNING_PODS[0]}" | base64 -d)
+    _preflight_ns=$(printf "%s" "$_first_pod_data" | jq -r '.[0]')
+    probe_cluster_exec_permission "$_preflight_ns"
+fi
+
 for pod_rec in "${RUNNING_PODS[@]}"; do
     pod_data=$(printf "%s" "$pod_rec" | base64 -d)
     src_namespace=$(printf "%s" "$pod_data" | jq -r '.[0]')
@@ -523,6 +633,10 @@ for pod_rec in "${RUNNING_PODS[@]}"; do
     host_network=$(printf "%s" "$pod_data" | jq -r '.[2]')
     service_account=$(printf "%s" "$pod_data" | jq -r '.[3]')
     pod_labels=$(printf "%s" "$pod_data" | jq -c '.[4]')
+    CURRENT_SRC_CONTAINER=$(printf "%s" "$pod_data" | jq -r '.[5] // ""')
+    if [[ "$CURRENT_SRC_CONTAINER" == "null" ]]; then
+        CURRENT_SRC_CONTAINER=""
+    fi
     if [[ "$service_account" == "null" ]] || [[ -z "$service_account" ]]; then
         service_account="default"
     fi
@@ -622,10 +736,32 @@ for pod_rec in "${RUNNING_PODS[@]}"; do
         POD_PLUGIN_POLICY_REFS=$(printf "%s," "${plugin_refs[@]}" | sed 's/,$//')
     fi
 
-    preflight_rc=$(run_exec_probe "$src_namespace" "$src_name" "command -v curl >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1")
-    if [[ "$preflight_rc" -ne 0 ]]; then
+    if [[ "$EXEC_FORBIDDEN_CLUSTER" -eq 1 ]]; then
         TOTAL_PODS_SKIPPED=$((TOTAL_PODS_SKIPPED + 1))
-        print_result "$src_namespace" "$src_name" "$host_network" "$service_account" "$netpol_count" "$netpol_match" "-" "-" "-" "SKIPPED" "Missing required tools in source pod (need curl + timeout; rc=$preflight_rc)."
+        print_result "$src_namespace" "$src_name" "$host_network" "$service_account" "$netpol_count" "$netpol_match" "-" "-" "-" "EXEC_FORBIDDEN" "kubectl exec denied cluster-wide for this identity; not re-tested per pod. $(exec_forbidden_detail_text)"
+        continue
+    fi
+
+    CLASSIFY_POD_EXEC_ACCESS_RESULT=""
+    classify_pod_exec_access "$src_namespace" "$src_name"
+    case "$CLASSIFY_POD_EXEC_ACCESS_RESULT" in
+        EXEC_FORBIDDEN)
+            EXEC_FORBIDDEN_CLUSTER=1
+            TOTAL_PODS_SKIPPED=$((TOTAL_PODS_SKIPPED + 1))
+            print_result "$src_namespace" "$src_name" "$host_network" "$service_account" "$netpol_count" "$netpol_match" "-" "-" "-" "EXEC_FORBIDDEN" "kubectl exec denied (pods/exec). $(exec_forbidden_detail_text)"
+            continue
+            ;;
+        EXEC_ERROR)
+            TOTAL_PODS_SKIPPED=$((TOTAL_PODS_SKIPPED + 1))
+            print_result "$src_namespace" "$src_name" "$host_network" "$service_account" "$netpol_count" "$netpol_match" "-" "-" "-" "EXEC_ERROR" "kubectl exec failed before in-pod tool check. $(truncate_value "$LAST_EXEC_FORBIDDEN_DETAIL")"
+            continue
+            ;;
+    esac
+
+    tools_rc=$(run_exec_probe "$src_namespace" "$src_name" "command -v curl >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1")
+    if [[ "$tools_rc" -ne 0 ]]; then
+        TOTAL_PODS_SKIPPED=$((TOTAL_PODS_SKIPPED + 1))
+        print_result "$src_namespace" "$src_name" "$host_network" "$service_account" "$netpol_count" "$netpol_match" "-" "-" "-" "SKIPPED" "Exec allowed but pod missing curl and/or timeout (rc=$tools_rc)."
         continue
     fi
     TOTAL_PODS_TESTED=$((TOTAL_PODS_TESTED + 1))
@@ -671,6 +807,9 @@ if [[ "$OUTPUT_MODE" == "human" ]]; then
         echo "  $key: ${PORT_STATUS_COUNTS[$key]}"
     done
     echo "Post-check: API=$POST_API_HEALTH | NODE_COUNT=$POST_NODE_COUNT"
+    if [[ "$EXEC_FORBIDDEN_CLUSTER" -eq 1 ]]; then
+        echo "Note: kubectl exec was forbidden for this identity; remaining pods were not exec-probed individually."
+    fi
     echo "Cluster port connectivity test complete."
 else
     jq -cn \
