@@ -11,6 +11,79 @@ names. gcloud uses the active account, or --gcloud-account when that flag is set
 Worker-node file checks use SSH only when --ssh-user is set. They do not start a
 privileged pod.
 
+Data collection (before scoring):
++------------------+-------------------------------------------------------------+
+| Source           | What is loaded                                              |
++------------------+-------------------------------------------------------------+
+| gcloud           | clusters describe; each node-pools describe; services list  |
+|                  | (enabled APIs); projects get-iam-policy. Optional: Artifact |
+|                  | Registry repos (5.1.1); binauthz policy export (5.1.3);     |
+|                  | compute networks subnets describe for cluster subnet (5.6.1). |
+| kubectl          | nodes; namespaces; pods -A; deploy,sts,ds,job,cronjob -A;  |
+|                  | rolebindings,clusterrolebindings -A; networkpolicy -A;      |
+|                  | serviceaccounts -A.                                         |
+| SSH              | Only with --ssh-user (and --ssh-key if needed). On each     |
+|                  | Ready node internal IP (--node-ips optional): kubelet       |
+|                  | kubeconfig and kubelet config path/mode/owner via remote    |
+|                  | stat. Requires kubectl nodes for internal IPs.              |
++------------------+-------------------------------------------------------------+
+
+Section 3 worker nodes (SSH only for the automated file checks):
++-------+----------------------------------------------------------+
+| Check | Evidence                                                 |
++-------+----------------------------------------------------------+
+| 3.1.1 | SSH: kubeconfig file mode (644 or stricter)              |
+| 3.1.2 | SSH: kubeconfig ownership root:root                      |
+| 3.1.3 | SSH: kubelet config file mode                            |
+| 3.1.4 | SSH: kubelet config file ownership root:root             |
++-------+----------------------------------------------------------+
+Without --ssh-user these four score MANUAL (SSH was not requested).
+
+Section 4 policies — automated checks in this script:
++-------+--------+------------------+----------------------------------------+
+| Check | gcloud | kubectl          | What                                   |
++-------+--------+------------------+----------------------------------------+
+| 4.1.4 |        | yes              | default service account on workloads   |
+| 4.1.6 |        | yes              | system:masters / cluster-admin binds   |
+| 4.1.8 |        | yes              | RBAC not bound to unauthenticated (L2) |
+| 4.1.9 |        | yes              | RBAC not bound to all authenticated    |
+| 4.3.2 | yes    | yes              | default-deny NetworkPolicy per app NS  |
+| 4.4.1 |        | yes              | secrets in env on workloads (L2)       |
++-------+--------+------------------+----------------------------------------+
+4.1.1, 4.1.2, 4.1.3, 4.1.5, 4.1.7, 4.2.1, 4.3.1, 4.4.2, 4.6.x are Manual in
+the benchmark and are listed but not scored here.
+
+Section 5 managed services — automated checks in this script:
++-------+--------+---------+------------------------------------------------+
+| Check | gcloud | kubectl | Notes                                          |
++-------+--------+---------+------------------------------------------------+
+| 5.1.1 | yes    |         | enabled APIs + Artifact Registry repo scanning |
+| 5.1.3 | yes    |         | cluster binauthz + policy export               |
+| 5.2.1 | yes    |         | node pool SA + project IAM                     |
+| 5.3.1 | yes    |         | application-layer Secrets encryption (L2)        |
+| 5.4.1 | yes    |         | GKE metadata server on pools (L2)                |
+| 5.5.1 | yes    |         | COS_CONTAINERD node image                        |
+| 5.5.2 | yes    |         | node auto-repair (L2)                            |
+| 5.5.3 | yes    |         | node auto-upgrade (L2)                           |
+| 5.5.4 | yes    |         | release channel                                |
+| 5.5.5 | yes    |         | Shielded GKE nodes                               |
+| 5.5.6 | yes    |         | integrity monitoring on pools                    |
+| 5.5.7 | yes    |         | Secure Boot on pools (L2)                        |
+| 5.6.1 | yes    |         | cluster + subnet (flow logs / intranode) (L2)  |
+| 5.6.2 | yes    |         | VPC-native / alias IPs                         |
+| 5.6.3 | yes    |         | control plane authorized networks (L2)         |
+| 5.6.4 | yes    |         | private endpoint / DNS access (L2)             |
+| 5.6.5 | yes    | yes     | private nodes; node external IPs from kubectl  |
+| 5.7.1 | yes    |         | logging and monitoring                           |
+| 5.8.1 | yes    |         | legacy client certificate issuance disabled    |
+| 5.8.3 | yes    |         | ABAC disabled                                  |
+| 5.9.2 | yes    |         | CMEK node boot disks (L2)                        |
+| 5.10.1| yes    |         | alpha clusters not used                        |
+| 5.10.2| yes    | hint    | pool sandbox config; counts gvisor pods; MANUAL|
+| 5.10.3| yes    |         | security posture dashboard (L2)                |
++-------+--------+---------+------------------------------------------------+
+(L2) runs only with --profile level2. 5.10.2 always returns MANUAL in code.
+
 Level 2 in this benchmark extends Level 1. --profile level1 is the default.
 --profile level2 runs both.
 
