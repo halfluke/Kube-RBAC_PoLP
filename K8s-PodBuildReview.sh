@@ -20,7 +20,7 @@
 #
 # Quick start:
 #   chmod +x K8s-PodBuildReview.sh
-#   ./K8s-PodBuildReview.sh --prefix vbit- --output ~/k8s-evidence/k8s-029
+#   ./K8s-PodBuildReview.sh --prefix app- --output ~/k8s-evidence/k8s-029
 #   ./K8s-PodBuildReview.sh --namespaces app-frontend,app-api --output /tmp/review
 #   ./K8s-PodBuildReview.sh --namespace-file namespaces.txt --exclude-ns pt-netprobe
 #
@@ -108,7 +108,7 @@ Namespace selection (at least one required):
   • --namespaces / --namespace-file / --prefix
 
 Examples:
-  ./K8s-PodBuildReview.sh -p vbit- -o ~/k8s-evidence/k8s-029
+  ./K8s-PodBuildReview.sh -p app- -o ~/k8s-evidence/k8s-029
   ./K8s-PodBuildReview.sh -n app-one,app-two -o /tmp/review
   ./K8s-PodBuildReview.sh -f customer-namespaces.txt --exclude-ns pt-netprobe
 
