@@ -30,6 +30,8 @@
 #             short-lived / bound tokens for service accounts (not legacy SA Secrets).
 #   K8S-054 — Kubeconfig must not rely on static token: entries (prefer exec / IdP plugin).
 #   K8S-056 — Human users must not authenticate via client-certificate-data in kubeconfig.
+#   K8S-053 — Anonymous / unauthenticated API access and system:anonymous RBAC: use
+#             K8s-ApiAnonymousAuthReview.sh (not this script).
 #
 # What this checks:
 #   1) Legacy ServiceAccount token Secrets cluster-wide:
